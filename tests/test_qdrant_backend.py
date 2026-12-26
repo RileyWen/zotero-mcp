@@ -191,7 +191,7 @@ class TestQdrantBackend(unittest.TestCase):
             s1 = svc.update_database(extract_fulltext=False)
             self.assertEqual(s1["added_items"], 2)
             self.assertEqual(s1["chunks_embedded"], 2)
-            self.assertEqual(fake_llm.doc_calls, 2)
+            self.assertEqual(fake_llm.doc_calls, 1)
             # Verify zero-quantization on_disk creation params
             self.assertTrue(fake_q.created_kwargs["vectors_config"]["dense"].on_disk)
             self.assertTrue(fake_q.created_kwargs["hnsw_config"].on_disk)
@@ -201,7 +201,7 @@ class TestQdrantBackend(unittest.TestCase):
             s2 = svc.update_database(extract_fulltext=False)
             self.assertEqual(s2["skipped_items"], 2)
             self.assertEqual(s2["chunks_embedded"], 0)
-            self.assertEqual(fake_llm.doc_calls, 2)
+            self.assertEqual(fake_llm.doc_calls, 1)
 
             # Metadata move (new collection) -> Tier 1 set_payload only, 0 embedding calls!
             fake_zot.items.return_value[0]["data"]["collections"] = ["COL1", "COL2"]
@@ -209,7 +209,7 @@ class TestQdrantBackend(unittest.TestCase):
             s3 = svc.update_database(extract_fulltext=False)
             self.assertEqual(s3["refreshed_unchanged"], 1)
             self.assertEqual(s3["chunks_embedded"], 0)
-            self.assertEqual(fake_llm.doc_calls, 2)
+            self.assertEqual(fake_llm.doc_calls, 1)
 
             # Search & batch_search (2 candidates -> reranker runs!)
             res = svc.search("pension subsidies", limit=5, filters={"collection": "COL2"})

@@ -323,6 +323,7 @@ class _StateDB:
                     meta_hash TEXT NOT NULL,
                     chunk_count INTEGER NOT NULL,
                     point_ids_json TEXT NOT NULL,
+                    has_fulltext INTEGER NOT NULL DEFAULT 0,
                     updated_at TEXT NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS sync_meta (
@@ -331,6 +332,10 @@ class _StateDB:
                 );
                 """
             )
+            cols = {r["name"] for r in conn.execute("PRAGMA table_info(synced_items)").fetchall()}
+            if "has_fulltext" not in cols:
+                conn.execute("ALTER TABLE synced_items ADD COLUMN has_fulltext INTEGER NOT NULL DEFAULT 0")
+                conn.execute("UPDATE synced_items SET has_fulltext = 1 WHERE chunk_count > 1")
 
     def get_all_items(self) -> dict[str, dict[str, Any]]:
         with self._conn() as conn:
@@ -346,6 +351,7 @@ class _StateDB:
         content_hash: str,
         meta_hash: str,
         point_ids: list[str],
+        has_fulltext: bool = False,
     ) -> None:
         now_iso = datetime.now(timezone.utc).isoformat()
         with self._conn() as conn:
@@ -353,17 +359,18 @@ class _StateDB:
                 """
                 INSERT INTO synced_items (
                     doc_key, library_key, item_key, date_modified,
-                    content_hash, meta_hash, chunk_count, point_ids_json, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    content_hash, meta_hash, chunk_count, point_ids_json, has_fulltext, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(doc_key) DO UPDATE SET
                     date_modified=excluded.date_modified,
                     content_hash=excluded.content_hash,
                     meta_hash=excluded.meta_hash,
                     chunk_count=excluded.chunk_count,
                     point_ids_json=excluded.point_ids_json,
+                    has_fulltext=excluded.has_fulltext,
                     updated_at=excluded.updated_at
                 """,
-                (doc_key, library_key, item_key, date_modified, content_hash, meta_hash, len(point_ids), json.dumps(point_ids), now_iso),
+                (doc_key, library_key, item_key, date_modified, content_hash, meta_hash, len(point_ids), json.dumps(point_ids), int(has_fulltext), now_iso),
             )
 
     def update_date_and_meta(self, doc_key: str, date_modified: str, meta_hash: str) -> None:
@@ -412,15 +419,16 @@ def chunk_paper_text(
     fulltext: str | None,
     target_tokens: int = 550,
     max_tokens: int = 750,
+    metadata_fallback: str | None = None,
 ) -> list[_PaperChunk]:
     """Split paper abstract and paged fulltext into natural chunks carrying 1-based pageNumber."""
     chunks: list[_PaperChunk] = []
     idx = 0
 
-    def emit(body: str, page: int | None, source: str) -> None:
+    def emit(body: str, page: int | None, source: str, min_chars: int = 25) -> None:
         nonlocal idx
         cleaned = re.sub(r"[ \t]+", " ", body.replace("\r\n", "\n")).strip()
-        if len(re.sub(r"\s+", "", cleaned)) < 25:
+        if len(re.sub(r"\s+", "", cleaned)) < min_chars:
             return
         embed_txt = f"{title}\n\n{cleaned}".strip() if title else cleaned
         chunks.append(
@@ -476,6 +484,11 @@ def chunk_paper_text(
                     buf_toks += pt
             if buf:
                 emit("\n\n".join(buf), page_no, "fulltext")
+
+    if not chunks and (metadata_fallback or title):
+        fb = (metadata_fallback or title or "").strip()
+        if fb:
+            emit(fb, page=None, source="metadata", min_chars=4)
 
     return chunks
 
@@ -914,25 +927,59 @@ class QdrantSemanticSearch:
     def _fetch_items_metadata(self, limit: int | None = None) -> tuple[str, list[dict[str, Any]]]:
         group_id = _client.get_active_group_id()
         lib_key = library_key_from_group_id(group_id) or "user"
-        zot = self.zotero_client
-        items: list[dict[str, Any]] = []
-        start = 0
-        page_size = 100
-        while True:
-            batch = zot.items(start=start, limit=page_size)
-            if not batch:
-                break
-            for it in batch:
-                data = it.get("data") or {}
-                if data.get("itemType") in _NON_INDEXED_TYPES:
-                    continue
-                items.append(it)
-                if limit and len(items) >= limit:
-                    return lib_key, items
-            if len(batch) < page_size:
-                break
-            start += page_size
-        return lib_key, items
+        try:
+            zot = self.zotero_client
+            items: list[dict[str, Any]] = []
+            start = 0
+            page_size = 100
+            while True:
+                batch = zot.items(start=start, limit=page_size)
+                if not batch:
+                    break
+                for it in batch:
+                    data = it.get("data") or {}
+                    if data.get("itemType") in _NON_INDEXED_TYPES:
+                        continue
+                    items.append(it)
+                    if limit and len(items) >= limit:
+                        return lib_key, items
+                if len(batch) < page_size:
+                    break
+                start += page_size
+            return lib_key, items
+        except Exception as e:
+            reader = get_local_zotero_reader()
+            if reader is None:
+                raise
+            logger.warning("Zotero HTTP API unavailable (%s); falling back to local zotero.sqlite reader", e)
+            try:
+                raw_items = reader.get_items_with_text(limit=limit, include_fulltext=False)
+                out: list[dict[str, Any]] = []
+                for ri in raw_items:
+                    itype = getattr(ri, "item_type", "") or ""
+                    if itype in _NON_INDEXED_TYPES:
+                        continue
+                    creators_raw = getattr(ri, "creators", None)
+                    creators = [{"name": c.strip()} for c in str(creators_raw).split(";") if c.strip()] if isinstance(creators_raw, str) else (creators_raw or [])
+                    out.append({
+                        "key": ri.key,
+                        "data": {
+                            "key": ri.key,
+                            "itemType": itype,
+                            "title": getattr(ri, "title", "") or "",
+                            "abstractNote": getattr(ri, "abstract", "") or "",
+                            "creators": creators,
+                            "date": getattr(ri, "date", None) or getattr(ri, "date_added", "") or "",
+                            "dateModified": getattr(ri, "date_modified", "") or "",
+                            "collections": list(getattr(ri, "collections", None) or []),
+                            "tags": list(getattr(ri, "tags", None) or []),
+                        },
+                    })
+                return lib_key, out
+            finally:
+                if hasattr(reader, "close"):
+                    with contextlib.suppress(Exception):
+                        reader.close()
 
     def _extract_fulltext_for_key(self, item_key: str, reader) -> str | None:
         if reader is None:
@@ -1007,7 +1054,14 @@ class QdrantSemanticSearch:
             }
             meta_hash = _sha256(json.dumps(meta_obj, sort_keys=True, ensure_ascii=False))
             prev = prev_map.get(dkey)
-            if not force_full_rebuild and prev and prev["date_modified"] == date_mod and prev["meta_hash"] == meta_hash:
+            prev_has_ft = int(prev.get("has_fulltext") or 0) if prev else 0
+            if (
+                not force_full_rebuild
+                and prev
+                and prev["date_modified"] == date_mod
+                and prev["meta_hash"] == meta_hash
+                and (not extract_fulltext or prev_has_ft == 1)
+            ):
                 stats["skipped_items"] += 1
                 continue
             candidates.append({"item": it, "item_key": ikey, "doc_key": dkey, "date_mod": date_mod, "meta": meta_obj, "meta_hash": meta_hash, "prev": prev})
@@ -1034,12 +1088,15 @@ class QdrantSemanticSearch:
             batch_sz = max(1, self.cfg.item_batch_size)
             for i in range(0, len(candidates), batch_sz):
                 batch = candidates[i : i + batch_sz]
-                for entry in batch:
-                    try:
-                        self._process_one_item(lib_key, entry, reader, stats)
-                    except Exception as e:
-                        logger.warning("Failed indexing %s: %s", entry["item_key"], e)
-                        stats["errors"] += 1
+                if reader is None:
+                    self._process_lightweight_batch(lib_key, batch, stats)
+                else:
+                    for entry in batch:
+                        try:
+                            self._process_one_item(lib_key, entry, reader, stats)
+                        except Exception as e:
+                            logger.warning("Failed indexing %s: %s", entry["item_key"], e)
+                            stats["errors"] += 1
                 _release_memory()
         finally:
             if reader is not None and hasattr(reader, "close"):
@@ -1059,6 +1116,194 @@ class QdrantSemanticSearch:
         self.state.set_meta("last_update", json.dumps(stats, ensure_ascii=False))
         return stats
 
+    def _process_lightweight_batch(self, lib_key: str, batch: list[dict[str, Any]], stats: dict[str, Any]) -> None:
+        """Pack multiple abstract/metadata-only papers into single token-budgeted Voyage API calls."""
+        plans: list[dict[str, Any]] = []
+        all_ids: list[str] = []
+        for entry in batch:
+            it = entry["item"]
+            data = it.get("data") or {}
+            ikey = entry["item_key"]
+            dkey = entry["doc_key"]
+            meta = entry["meta"]
+            prev = entry["prev"]
+
+            if prev and int(prev.get("has_fulltext") or 0) == 1:
+                stats["skipped_items"] += 1
+                continue
+
+            abstract = str(data.get("abstractNote") or "")
+            fb_parts = [p for p in (meta["title"], meta["authors"], " ".join(meta["tags"])) if p]
+            chunks = chunk_paper_text(meta["title"], abstract, None, metadata_fallback=" | ".join(fb_parts))
+            content_hash = _sha256("\n".join(c.chunk_hash for c in chunks))
+
+            if prev and prev["content_hash"] == content_hash:
+                if prev["meta_hash"] != entry["meta_hash"] and int(prev["chunk_count"]) > 0:
+                    self.qdrant.set_payload(
+                        collection_name=self.cfg.collection,
+                        payload={
+                            "title": meta["title"],
+                            "authors": meta["authors"],
+                            "year": meta["year"],
+                            "itemType": meta["itemType"],
+                            "collectionKeys": meta["collectionKeys"],
+                            "tags": meta["tags"],
+                            "dateModified": entry["date_mod"],
+                        },
+                        points=models.FilterSelector(
+                            filter=models.Filter(
+                                must=[models.FieldCondition(key="documentKey", match=models.MatchValue(value=dkey))]
+                            )
+                        ),
+                        wait=True,
+                    )
+                self.state.update_date_and_meta(dkey, entry["date_mod"], entry["meta_hash"])
+                stats["refreshed_unchanged"] += 1
+                continue
+
+            if not chunks:
+                self.state.save_item(dkey, lib_key, ikey, entry["date_mod"], content_hash, entry["meta_hash"], [], has_fulltext=False)
+                stats["skipped_items"] += 1
+                continue
+
+            occ_map: dict[str, int] = {}
+            desired: list[tuple[str, _PaperChunk]] = []
+            for ch in chunks:
+                occ = occ_map.get(ch.chunk_hash, 0)
+                occ_map[ch.chunk_hash] = occ + 1
+                pid = make_point_id(lib_key, ikey, self.cfg.doc_embedding_model, ch.chunk_hash, occ)
+                desired.append((pid, ch))
+                all_ids.append(pid)
+
+            plans.append({
+                "entry": entry,
+                "ikey": ikey,
+                "dkey": dkey,
+                "meta": meta,
+                "prev": prev,
+                "chunks": chunks,
+                "content_hash": content_hash,
+                "desired": desired,
+                "desired_ids": [pid for pid, _ in desired],
+            })
+
+        if not plans:
+            return
+
+        existing_pts = self.qdrant.retrieve(
+            collection_name=self.cfg.collection,
+            ids=all_ids,
+            with_payload=False,
+            with_vectors=["sparse"],
+        )
+        existing_by_id = {str(p.id): p for p in existing_pts}
+
+        to_embed: list[tuple[dict[str, Any], str, _PaperChunk]] = []
+        to_backfill_sparse: list[tuple[str, _PaperChunk]] = []
+        for plan in plans:
+            for pid, ch in plan["desired"]:
+                ex = existing_by_id.get(pid)
+                if ex is None:
+                    to_embed.append((plan, pid, ch))
+                else:
+                    stats["chunks_reused"] += 1
+                    vecs = ex.vector if isinstance(ex.vector, dict) else {}
+                    if not vecs.get("sparse"):
+                        to_backfill_sparse.append((pid, ch))
+
+        if to_backfill_sparse:
+            upd_vecs: list[models.PointVectors] = []
+            for pid, ch in to_backfill_sparse:
+                si, sv = build_sparse_vector(ch.embed_text, is_query=False)
+                if si:
+                    upd_vecs.append(models.PointVectors(id=pid, vector={"sparse": models.SparseVector(indices=si, values=sv)}))
+            if upd_vecs:
+                self.qdrant.update_vectors(collection_name=self.cfg.collection, points=upd_vecs, wait=True)
+                stats["sparse_backfilled"] += len(upd_vecs)
+
+        if to_embed:
+            b_items: list[tuple[dict[str, Any], str, _PaperChunk]] = []
+            b_toks = 0
+            for item_tup in to_embed:
+                ch = item_tup[2]
+                if b_items and (len(b_items) >= self.cfg.embed_batch_size or b_toks + ch.est_tokens > self.cfg.embed_max_batch_tokens):
+                    self._upsert_mixed_embedded_batch(lib_key, b_items)
+                    b_items, b_toks = [], 0
+                b_items.append(item_tup)
+                b_toks += ch.est_tokens
+            if b_items:
+                self._upsert_mixed_embedded_batch(lib_key, b_items)
+            stats["chunks_embedded"] += len(to_embed)
+
+        for plan in plans:
+            self.qdrant.delete(
+                collection_name=self.cfg.collection,
+                points_selector=models.FilterSelector(
+                    filter=models.Filter(
+                        must=[models.FieldCondition(key="documentKey", match=models.MatchValue(value=plan["dkey"]))],
+                        must_not=[models.HasIdCondition(has_id=plan["desired_ids"])],
+                    )
+                ),
+                wait=True,
+            )
+            self.state.save_item(
+                plan["dkey"],
+                lib_key,
+                plan["ikey"],
+                plan["entry"]["date_mod"],
+                plan["content_hash"],
+                plan["entry"]["meta_hash"],
+                plan["desired_ids"],
+                has_fulltext=False,
+            )
+            stats["processed_items"] += 1
+            if plan["prev"] is None:
+                stats["added_items"] += 1
+            else:
+                stats["updated_items"] += 1
+
+    def _upsert_mixed_embedded_batch(
+        self,
+        lib_key: str,
+        batch: list[tuple[dict[str, Any], str, _PaperChunk]],
+    ) -> None:
+        vecs = self.llm.embed_documents([ch.embed_text for _, _, ch in batch])
+        pts: list[models.PointStruct] = []
+        for (plan, pid, ch), dvec in zip(batch, vecs):
+            meta = plan["meta"]
+            si, sv = build_sparse_vector(ch.embed_text, is_query=False)
+            vec_map: dict[str, Any] = {"dense": dvec}
+            if si:
+                vec_map["sparse"] = models.SparseVector(indices=si, values=sv)
+            pts.append(
+                models.PointStruct(
+                    id=pid,
+                    vector=vec_map,
+                    payload={
+                        "libraryKey": lib_key,
+                        "itemKey": plan["ikey"],
+                        "documentKey": plan["dkey"],
+                        "title": meta["title"],
+                        "authors": meta["authors"],
+                        "year": meta["year"],
+                        "itemType": meta["itemType"],
+                        "collectionKeys": meta["collectionKeys"],
+                        "tags": meta["tags"],
+                        "chunkIndex": ch.chunk_index,
+                        "totalChunks": len(plan["chunks"]),
+                        "pageNumber": ch.page_number,
+                        "textSource": ch.text_source,
+                        "text": ch.text,
+                        "contentHash": plan["content_hash"],
+                        "chunkHash": ch.chunk_hash,
+                        "modelId": self.cfg.doc_embedding_model,
+                        "dateModified": plan["entry"]["date_mod"],
+                        "published": True,
+                    },
+                )
+            )
+        self.qdrant.upsert(collection_name=self.cfg.collection, points=pts, wait=True)
+
     def _process_one_item(self, lib_key: str, entry: dict[str, Any], reader, stats: dict[str, Any]) -> None:
         it = entry["item"]
         data = it.get("data") or {}
@@ -1069,7 +1314,13 @@ class QdrantSemanticSearch:
 
         abstract = str(data.get("abstractNote") or "")
         fulltext = self._extract_fulltext_for_key(ikey, reader) if reader is not None else None
-        chunks = chunk_paper_text(meta["title"], abstract, fulltext)
+        has_ft = bool(fulltext and fulltext.strip())
+        # Never downgrade an already fulltext-indexed item to abstract-only when running extract_fulltext=False
+        if reader is None and prev and int(prev.get("has_fulltext") or 0) == 1:
+            stats["skipped_items"] += 1
+            return
+        fb_parts = [p for p in (meta["title"], meta["authors"], " ".join(meta["tags"])) if p]
+        chunks = chunk_paper_text(meta["title"], abstract, fulltext, metadata_fallback=" | ".join(fb_parts))
         content_hash = _sha256("\n".join(c.chunk_hash for c in chunks))
 
         # Tier 1: content identical, only metadata or timestamp changed -> zero Embedding calls!
@@ -1098,7 +1349,7 @@ class QdrantSemanticSearch:
             return
 
         if not chunks:
-            self.state.save_item(dkey, lib_key, ikey, entry["date_mod"], content_hash, entry["meta_hash"], [])
+            self.state.save_item(dkey, lib_key, ikey, entry["date_mod"], content_hash, entry["meta_hash"], [], has_fulltext=has_ft)
             stats["skipped_items"] += 1
             return
 
@@ -1171,7 +1422,7 @@ class QdrantSemanticSearch:
             wait=True,
         )
 
-        self.state.save_item(dkey, lib_key, ikey, entry["date_mod"], content_hash, entry["meta_hash"], desired_ids)
+        self.state.save_item(dkey, lib_key, ikey, entry["date_mod"], content_hash, entry["meta_hash"], desired_ids, has_fulltext=has_ft)
         stats["processed_items"] += 1
         if prev is None:
             stats["added_items"] += 1
