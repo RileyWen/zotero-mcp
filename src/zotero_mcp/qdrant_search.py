@@ -495,6 +495,7 @@ class QdrantSemanticSearch:
         self.cfg = QdrantBackendConfig.load(config_path)
         self.qdrant = qdrant_client or QdrantClient(
             url=self.cfg.qdrant_url,
+            port=None,
             api_key=self.cfg.qdrant_api_key or None,
             timeout=self.cfg.timeout_seconds,
             verify=self.cfg.verify_ssl,
@@ -937,7 +938,10 @@ class QdrantSemanticSearch:
         if reader is None:
             return None
         try:
-            return reader.extract_fulltext_for_item(item_key)
+            items = reader.get_items_with_text(key_filter=item_key, include_fulltext=True)
+            if items and getattr(items[0], "fulltext", None):
+                return str(items[0].fulltext)
+            return None
         except Exception as e:
             logger.debug("Fulltext extraction failed for %s: %s", item_key, e)
             return None
@@ -1240,6 +1244,7 @@ def read_qdrant_status(config_path: str | None = None) -> dict[str, Any]:
     try:
         qc = QdrantClient(
             url=cfg.qdrant_url,
+            port=None,
             api_key=cfg.qdrant_api_key or None,
             timeout=10.0,
             verify=cfg.verify_ssl,
