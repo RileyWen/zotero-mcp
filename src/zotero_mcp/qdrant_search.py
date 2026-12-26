@@ -61,7 +61,7 @@ def _sha256(text: str) -> str:
 def _estimate_tokens(text: str) -> int:
     cjk = len(_CJK_RE.findall(text))
     non_cjk = max(0, len(text) - cjk)
-    return int(cjk * 1.1 + non_cjk / 3.5) + 1
+    return int(cjk * 1.35 + non_cjk / 3.2) + 1
 
 
 def make_document_key(library_key: str, item_key: str) -> str:
@@ -104,7 +104,7 @@ class QdrantBackendConfig:
     rerank_candidates: int = 20
     rerank_max_chars: int = 650
     item_batch_size: int = 16
-    doc_pacing_on_429_seconds: float = 7.0
+    doc_pacing_on_429_seconds: float = 5.2
 
     @classmethod
     def load(cls, config_path: str | None = None) -> "QdrantBackendConfig":
@@ -151,6 +151,7 @@ class QdrantBackendConfig:
             rerank_enabled=rerank_flag and bool(rerank_model),
             embedding_dim=int(_get("ZOTERO_EMBEDDING_DIM", qcfg.get("embedding_dim"), _get("EMBEDDING_DIM", None, "1024"))),
             state_db_path=Path(_get("ZOTERO_QDRANT_STATE_DB", qcfg.get("state_db_path"), state_default)),
+            doc_pacing_on_429_seconds=float(_get("DOC_PACING_ON_429_SECONDS", qcfg.get("doc_pacing_on_429_seconds"), "5.2")),
         )
 
 
@@ -198,7 +199,7 @@ class _LiteLLMHttp:
                     elif is_doc:
                         self._doc_pacing = self.cfg.doc_pacing_on_429_seconds
                         self._ok_doc_calls = 0
-                        sleep_s = max(10.0, self._doc_pacing + 2.0) if attempt <= 2 else min(60.0, 15.0 * attempt)
+                        sleep_s = max(6.0, self._doc_pacing + 1.0) if attempt == 1 else min(30.0, 6.0 * attempt)
                     else:
                         sleep_s = 3.0 * attempt
                     logger.warning("LiteLLM %s HTTP 429 (%d/%d), sleeping %.1fs", path, attempt, max_attempts, sleep_s)
@@ -208,11 +209,6 @@ class _LiteLLMHttp:
                     time.sleep(min(30.0, 3.0 * attempt))
                     continue
                 resp.raise_for_status()
-                if is_doc and self._doc_pacing > 0:
-                    self._ok_doc_calls += 1
-                    if self._ok_doc_calls >= 20:
-                        self._doc_pacing = 0.0
-                        self._ok_doc_calls = 0
                 return resp.json()
             except Exception as e:
                 last_err = e
