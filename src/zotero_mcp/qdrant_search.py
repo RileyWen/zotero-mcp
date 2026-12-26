@@ -565,6 +565,7 @@ class QdrantSemanticSearch:
             ("itemType", models.PayloadSchemaType.KEYWORD),
             ("tags", models.PayloadSchemaType.KEYWORD),
             ("modelId", models.PayloadSchemaType.KEYWORD),
+            ("textSource", models.PayloadSchemaType.KEYWORD),
             ("published", models.PayloadSchemaType.BOOL),
             ("year", models.PayloadSchemaType.INTEGER),
         ):
@@ -999,6 +1000,7 @@ class QdrantSemanticSearch:
         limit: int | None = None,
         extract_fulltext: bool = True,
         automatic: bool = False,
+        priority_item_keys: list[str] | None = None,
     ) -> dict[str, Any]:
         """Metadata-first, 16-item batched incremental sync with chunk-level vector reuse."""
         t0 = time.monotonic()
@@ -1065,6 +1067,11 @@ class QdrantSemanticSearch:
                 stats["skipped_items"] += 1
                 continue
             candidates.append({"item": it, "item_key": ikey, "doc_key": dkey, "date_mod": date_mod, "meta": meta_obj, "meta_hash": meta_hash, "prev": prev})
+
+        if priority_item_keys:
+            prio_rank = {k: idx for idx, k in enumerate(priority_item_keys)}
+            fallback = len(prio_rank) + 1
+            candidates.sort(key=lambda c: prio_rank.get(c["item_key"], fallback))
 
         # Delete removed items when running a full library sweep (limit is None)
         if limit is None:
