@@ -133,6 +133,23 @@ def idle_unload_enabled(config_path: str | None) -> bool:
         return False
 
 
+def use_qdrant_backend(config_path: str | None = None) -> bool:
+    """Whether the Qdrant hybrid backend is selected via env or config.json."""
+    env_backend = os.environ.get("ZOTERO_VECTOR_BACKEND", "").strip().lower()
+    if env_backend == "qdrant":
+        return True
+    if env_backend == "chroma":
+        return False
+    if config_path and os.path.exists(config_path):
+        try:
+            with open(config_path, encoding="utf-8") as f:
+                sem = json.load(f).get("semantic_search", {})
+            return str(sem.get("backend", "")).strip().lower() == "qdrant"
+        except Exception:
+            return False
+    return False
+
+
 def semantic_search_configured(config_path: str | None) -> bool:
     """Whether this install has semantic search set up at all.
 
@@ -141,6 +158,8 @@ def semantic_search_configured(config_path: str | None) -> bool:
     whole point of the gates above. Used to decide whether the Windows
     main-thread pre-import in ``cli.serve`` applies (#485).
     """
+    if use_qdrant_backend(config_path):
+        return False  # Qdrant backend is lightweight and never needs ChromaDB pre-import
     if not config_path or not os.path.exists(config_path):
         return False
     try:

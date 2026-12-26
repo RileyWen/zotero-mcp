@@ -1591,21 +1591,31 @@ def semantic_search(
 
         ctx.info(f"Performing semantic search for: '{query}'")
 
-        # Import semantic search module
-        try:
-            from zotero_mcp.semantic_search import create_semantic_search
-        except ImportError:
-            return (
-                "Semantic search is not available.\n"
-                f"{_utils.install_hint('semantic')}\n\n"
-                "This installs chromadb, sentence-transformers, and related dependencies."
-            )
-
         # Determine config path
         config_path = Path.home() / ".config" / "zotero-mcp" / "config.json"
 
-        # Create semantic search instance
-        search = create_semantic_search(str(config_path))
+        # Import semantic search module (Qdrant hybrid backend when enabled, else ChromaDB)
+        from zotero_mcp.config_light import use_qdrant_backend
+
+        if use_qdrant_backend(str(config_path)):
+            try:
+                from zotero_mcp.qdrant_search import QdrantSemanticSearch
+            except ImportError:
+                return (
+                    "Qdrant semantic search backend requires `qdrant-client` and `jieba`.\n"
+                    "Install with: pip install 'zotero-mcp-server[qdrant]'"
+                )
+            search = QdrantSemanticSearch(str(config_path))
+        else:
+            try:
+                from zotero_mcp.semantic_search import create_semantic_search
+            except ImportError:
+                return (
+                    "Semantic search is not available.\n"
+                    f"{_utils.install_hint('semantic')}\n\n"
+                    "This installs chromadb, sentence-transformers, and related dependencies."
+                )
+            search = create_semantic_search(str(config_path))
 
         # Fire-and-forget: if auto-update is due, kick off a background sync
         # so subsequent searches see fresh library state. Never blocks here.
@@ -1803,21 +1813,31 @@ def update_search_database(
     try:
         ctx.info("Starting semantic search database update...")
 
-        # Import semantic search module
-        try:
-            from zotero_mcp.semantic_search import create_semantic_search
-        except ImportError:
-            return (
-                "Semantic search is not available.\n"
-                f"{_utils.install_hint('semantic')}\n\n"
-                "This installs chromadb, sentence-transformers, and related dependencies."
-            )
-
         # Determine config path
         config_path = Path.home() / ".config" / "zotero-mcp" / "config.json"
 
-        # Create semantic search instance
-        search = create_semantic_search(str(config_path))
+        # Import semantic search module (Qdrant hybrid backend when enabled, else ChromaDB)
+        from zotero_mcp.config_light import use_qdrant_backend
+
+        if use_qdrant_backend(str(config_path)):
+            try:
+                from zotero_mcp.qdrant_search import QdrantSemanticSearch
+            except ImportError:
+                return (
+                    "Qdrant semantic search backend requires `qdrant-client` and `jieba`.\n"
+                    "Install with: pip install 'zotero-mcp-server[qdrant]'"
+                )
+            search = QdrantSemanticSearch(str(config_path))
+        else:
+            try:
+                from zotero_mcp.semantic_search import create_semantic_search
+            except ImportError:
+                return (
+                    "Semantic search is not available.\n"
+                    f"{_utils.install_hint('semantic')}\n\n"
+                    "This installs chromadb, sentence-transformers, and related dependencies."
+                )
+            search = create_semantic_search(str(config_path))
 
         # Use fulltext extraction when in local mode (has access to PDFs)
         stats = search.update_database(
@@ -1898,21 +1918,54 @@ def get_search_database_status(*, ctx: Context) -> str:
     try:
         ctx.info("Getting semantic search database status...")
 
+        # Determine config path
+        config_path = Path.home() / ".config" / "zotero-mcp" / "config.json"
+
+        from zotero_mcp.config_light import load_update_config, should_update, use_qdrant_backend
+
+        if use_qdrant_backend(str(config_path)):
+            try:
+                from zotero_mcp.qdrant_search import read_qdrant_status
+            except ImportError:
+                return (
+                    "Qdrant semantic search backend requires `qdrant-client` and `jieba`.\n"
+                    "Install with: pip install 'zotero-mcp-server[qdrant]'"
+                )
+            collection_info = read_qdrant_status(str(config_path))
+            update_config = load_update_config(str(config_path))
+            output = [
+                "# Semantic Search Database Status (Qdrant Hybrid)",
+                "",
+                "## Collection Information",
+                f"**Backend:** Qdrant (`{collection_info.get('qdrant_url', '')}`)",
+                f"**Collection:** {collection_info.get('name', 'Unknown')}",
+                f"**Point Count:** {collection_info.get('count', 0)}",
+                f"**Synced Items (local state):** {collection_info.get('article_records', 0)}",
+                f"**Models:** {collection_info.get('embedding_model', 'Unknown')}",
+            ]
+            if collection_info.get("error"):
+                output.append(f"**Error:** {collection_info['error']}")
+            elif not collection_info.get("initialized"):
+                output.append("**Status:** Not initialized — run zotero_update_search_database first.")
+            output.extend([
+                "",
+                "## Update Configuration",
+                f"**Auto Update:** {update_config.get('auto_update', False)}",
+                f"**Last Update:** {update_config.get('last_update', 'Never')}",
+            ])
+            return "\n".join(output)
+
         # Import the lightweight, model-free status readers. These live in the
         # semantic-search modules so they share the [semantic] extra's import
         # guard, but neither loads an embedding model or a Zotero client.
         try:
             from zotero_mcp.chroma_client import read_collection_status
-            from zotero_mcp.semantic_search import load_update_config, should_update
         except ImportError:
             return (
                 "Semantic search is not available.\n"
                 f"{_utils.install_hint('semantic')}\n\n"
                 "This installs chromadb, sentence-transformers, and related dependencies."
             )
-
-        # Determine config path
-        config_path = Path.home() / ".config" / "zotero-mcp" / "config.json"
 
         # Read status without loading any embedding model (fast, no network).
         collection_info = read_collection_status(str(config_path))
@@ -1989,3 +2042,46 @@ def get_search_database_status(*, ctx: Context) -> str:
     except Exception as e:
         ctx.error(f"Error getting database status: {str(e)}")
         return f"Error getting database status: {str(e)}"
+
+
+@mcp.tool(
+    name="zotero_batch_semantic_search",
+    description=(
+        "Run 1-10 semantic/hybrid queries in ONE batched embedding call and ONE Qdrant batch RPC "
+        "(requires ZOTERO_VECTOR_BACKEND=qdrant). Supports collection/tag/item_type filters, "
+        "optional Voyage reranking, and cross-query deduplication."
+    ),
+)
+def batch_semantic_search(
+    queries: list[str],
+    limit_per_query: int = 5,
+    mode: Literal["hybrid", "dense", "sparse"] = "hybrid",
+    collection_key: str | None = None,
+    rerank: bool = True,
+    deduplicate: bool = True,
+    *,
+    ctx: Context,
+) -> str:
+    try:
+        config_path = Path.home() / ".config" / "zotero-mcp" / "config.json"
+        from zotero_mcp.config_light import use_qdrant_backend
+
+        if not use_qdrant_backend(str(config_path)):
+            return "zotero_batch_semantic_search requires ZOTERO_VECTOR_BACKEND=qdrant."
+        from zotero_mcp.qdrant_search import QdrantSemanticSearch
+
+        search = QdrantSemanticSearch(str(config_path))
+        filters = {"collection": collection_key} if collection_key else None
+        res = search.batch_search(
+            queries=queries,
+            limit_per_query=limit_per_query,
+            filters=filters,
+            group_id=_client.get_active_group_id(),
+            mode=mode,
+            rerank=rerank,
+            deduplicate=deduplicate,
+        )
+        return json.dumps(res, ensure_ascii=False, indent=2)
+    except Exception as e:
+        ctx.error(f"Error in batch semantic search: {e}")
+        return f"Error in batch semantic search: {e}"
