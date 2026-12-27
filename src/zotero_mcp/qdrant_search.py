@@ -41,7 +41,7 @@ from .qdrant_sparse import build_sparse_vector
 logger = logging.getLogger("zotero_mcp.qdrant")
 
 _UUID_NS = uuid.UUID("c4b1e08a-6b19-4c92-8c42-4d3e7c0a91b2")
-_CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+_NON_ASCII_RE = re.compile(r"[^\x00-\x7f]")
 _NON_INDEXED_TYPES = frozenset({"attachment", "note", "annotation"})
 
 
@@ -59,9 +59,9 @@ def _sha256(text: str) -> str:
 
 
 def _estimate_tokens(text: str) -> int:
-    cjk = len(_CJK_RE.findall(text))
-    non_cjk = max(0, len(text) - cjk)
-    return int(cjk * 1.35 + non_cjk / 3.2) + 1
+    non_ascii = len(_NON_ASCII_RE.findall(text))
+    ascii_cnt = max(0, len(text) - non_ascii)
+    return int(non_ascii * 1.8 + ascii_cnt / 3.2) + 1
 
 
 def make_document_key(library_key: str, item_key: str) -> str:
@@ -155,6 +155,10 @@ class QdrantBackendConfig:
         )
 
 
+class _BatchTooLargeForTpmError(RuntimeError):
+    """Raised when LiteLLM rejects a single batch as exceeding deployment TPM limit."""
+
+
 class _LiteLLMHttp:
     def __init__(self, cfg: QdrantBackendConfig):
         self.cfg = cfg
@@ -193,6 +197,9 @@ class _LiteLLMHttp:
                     self._last_doc_ts = time.monotonic()
                 resp = self._client().post(path, json=payload)
                 if resp.status_code == 429:
+                    body_low = resp.text.lower()
+                    if "over the largest tpm limit" in body_low or "so retrying cannot help" in body_low:
+                        raise _BatchTooLargeForTpmError(resp.text[:300])
                     ra = resp.headers.get("Retry-After")
                     if ra and ra.isdigit():
                         sleep_s = float(ra) + 1.0
@@ -210,6 +217,8 @@ class _LiteLLMHttp:
                     continue
                 resp.raise_for_status()
                 return resp.json()
+            except _BatchTooLargeForTpmError:
+                raise
             except Exception as e:
                 last_err = e
                 if attempt < max_attempts:
@@ -219,18 +228,25 @@ class _LiteLLMHttp:
     def embed_documents(self, texts: list[str]) -> list[list[float]]:
         if not texts:
             return []
-        data = self._post(
-            "/embeddings",
-            {
-                "model": self.cfg.doc_embedding_model,
-                "input": texts,
-                "input_type": "document",
-                "output_dimension": self.cfg.embedding_dim,
-            },
-            is_doc=True,
-        )
-        items = sorted(data["data"], key=lambda x: x["index"])
-        return [it["embedding"] for it in items]
+        try:
+            data = self._post(
+                "/embeddings",
+                {
+                    "model": self.cfg.doc_embedding_model,
+                    "input": texts,
+                    "input_type": "document",
+                    "output_dimension": self.cfg.embedding_dim,
+                },
+                is_doc=True,
+            )
+            items = sorted(data["data"], key=lambda x: x["index"])
+            return [it["embedding"] for it in items]
+        except _BatchTooLargeForTpmError:
+            if len(texts) <= 1:
+                raise
+            mid = len(texts) // 2
+            logger.warning("LiteLLM batch (%d texts) exceeded single-deployment TPM cap; bisecting into %d + %d", len(texts), mid, len(texts) - mid)
+            return self.embed_documents(texts[:mid]) + self.embed_documents(texts[mid:])
 
     def embed_queries(self, queries: list[str]) -> list[list[float]]:
         if not queries:
